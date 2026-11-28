@@ -14,7 +14,9 @@
 
 #define XR_USE_PLATFORM_WIN32
 #define XR_USE_GRAPHICS_API_D3D11
+#define XR_USE_GRAPHICS_API_D3D12
 #include <d3d11.h>
+#include <d3d12.h>
 #include <unknwn.h>
 
 #include <openxr/openxr.h>
@@ -30,6 +32,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Версия слоя: номер берётся из SYS\\layer\\layer_version.txt (его подставляет sys_tool.pyw ключами /DLAYER_VER_*).
@@ -114,7 +117,7 @@ int64_t g_mfmt = 0;
 ID3D11Device* g_dev = nullptr;
 ID3D11DeviceContext* g_ctx = nullptr;
 XrSwapchain g_msc = XR_NULL_HANDLE;
-std::vector<ID3D11Texture2D*> g_mtex;
+std::vector<void*> g_mtex;  // ID3D11Texture2D* (DirectX 11) или ID3D12Resource* (DirectX 12)
 
 PFN_xrCreateSession n_xrCreateSession = nullptr;
 PFN_xrDestroySession n_xrDestroySession = nullptr;
@@ -175,7 +178,7 @@ std::vector<ZoneItem> g_zones;
 ULONGLONG g_zonesMs = 0;
 size_t g_zCap = kZMax;  // сколько зон показывать (каждая зона - отдельный слой); при отказе рантайма уменьшается (см. xrEndFrame)
 XrSwapchain g_zsc = XR_NULL_HANDLE;
-std::vector<ID3D11Texture2D*> g_ztex;
+std::vector<void*> g_ztex;
 bool g_zReady = false;
 ULONGLONG g_mkCmdMs = 0;
 // Режим сна: пока программа IL-2 Contact не запущена, слой ничего не делает в кадре (не читает позы рук и голову, не шлёт пакеты,
@@ -307,6 +310,187 @@ void netClose() {
     }
 }
 
+// --- DirectX 12 (IL-2 Корея в режиме OpenXR работает на DirectX 12) -----------------------------------
+// Изображения swapchain слоя заполняются копированием из upload-буфера командным списком на очереди игры (она передаётся в сессии).
+// По спецификации XR_KHR_D3D12_enable цветное изображение при acquire находится в состоянии RENDER_TARGET и в нём же должно быть
+// возвращено: переводим в COPY_DEST, копируем, переводим обратно. Ждать завершения на CPU не нужно (рантайм синхронизируется по той же очереди);
+// ждём только перед повторным использованием своего аллокатора и буфера (кольцо из kUpSlots слотов).
+ID3D12Device* g_dev12 = nullptr;
+ID3D12CommandQueue* g_q12 = nullptr;
+constexpr int kUpSlots = 3;
+struct UpSlot {
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12Resource* buf = nullptr;
+    UINT64 size = 0;
+    UINT64 fence = 0;
+};
+UpSlot g_up[kUpSlots];
+ID3D12GraphicsCommandList* g_cl12 = nullptr;
+ID3D12Fence* g_fence12 = nullptr;
+HANDLE g_fev12 = nullptr;
+UINT64 g_fv12 = 0;
+int g_upNext = 0;
+bool g_dx12ok = false;
+
+void dx12WaitFence(UINT64 v) {
+    if (!g_fence12 || !g_fev12 || g_fence12->GetCompletedValue() >= v) return;
+    if (SUCCEEDED(g_fence12->SetEventOnCompletion(v, g_fev12))) WaitForSingleObject(g_fev12, 2000);
+}
+
+void dx12Release() {
+    if (g_dx12ok) dx12WaitFence(g_fv12);  // GPU закончил работу с нашими ресурсами
+    for (auto& s : g_up) {
+        if (s.buf) s.buf->Release();
+        if (s.alloc) s.alloc->Release();
+        s = UpSlot{};
+    }
+    if (g_cl12) g_cl12->Release();
+    g_cl12 = nullptr;
+    if (g_fence12) g_fence12->Release();
+    g_fence12 = nullptr;
+    if (g_fev12) CloseHandle(g_fev12);
+    g_fev12 = nullptr;
+    if (g_q12) g_q12->Release();
+    g_q12 = nullptr;
+    if (g_dev12) g_dev12->Release();
+    g_dev12 = nullptr;
+    g_fv12 = 0;
+    g_upNext = 0;
+    g_dx12ok = false;
+}
+
+bool dx12Init() {
+    g_dx12ok = false;
+    if (!g_dev12 || !g_q12) return false;
+    D3D12_COMMAND_LIST_TYPE type = g_q12->GetDesc().Type;
+    for (auto& s : g_up)
+        if (FAILED(g_dev12->CreateCommandAllocator(type, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&s.alloc)))) {
+            logf_("DX12: CreateCommandAllocator не удалось");
+            return false;
+        }
+    if (FAILED(g_dev12->CreateCommandList(0, type, g_up[0].alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&g_cl12)))) {
+        logf_("DX12: CreateCommandList не удалось");
+        return false;
+    }
+    g_cl12->Close();
+    if (FAILED(g_dev12->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&g_fence12)))) {
+        logf_("DX12: CreateFence не удалось");
+        return false;
+    }
+    g_fev12 = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_dx12ok = (g_fev12 != nullptr);
+    return g_dx12ok;
+}
+
+DXGI_FORMAT dx12TypedFormat(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        default: return f;
+    }
+}
+
+// Копирует W x H пикселей (4 байта на пиксель) в подресурс 0 текстуры tex.
+void dx12Upload(ID3D12Resource* tex, const uint8_t* px, UINT W, UINT H) {
+    if (!g_dx12ok || !tex) return;
+    D3D12_RESOURCE_DESC d = tex->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT rows = 0;
+    UINT64 rowSize = 0, total = 0;
+    g_dev12->GetCopyableFootprints(&d, 0, 1, 0, &fp, &rows, &rowSize, &total);
+    if (total == 0 || rows < H || fp.Footprint.Width < W) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            logf_("DX12: размер изображения swapchain (%ux%u) не подходит под %ux%u", (unsigned)fp.Footprint.Width, rows, W, H);
+        }
+        return;
+    }
+    UpSlot& s = g_up[g_upNext];
+    g_upNext = (g_upNext + 1) % kUpSlots;
+    dx12WaitFence(s.fence);  // свои предыдущие копии через этот слот завершены
+    if (!s.buf || s.size < total) {
+        if (s.buf) s.buf->Release();
+        s.buf = nullptr;
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bd{};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = total;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(g_dev12->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&s.buf)))) {
+            logf_("DX12: не создан upload-буфер (%llu байт)", (unsigned long long)total);
+            s.buf = nullptr;
+            s.size = 0;
+            return;
+        }
+        s.size = total;
+    }
+    uint8_t* m = nullptr;
+    D3D12_RANGE none{0, 0};
+    if (FAILED(s.buf->Map(0, &none, reinterpret_cast<void**>(&m))) || !m) return;
+    for (UINT y = 0; y < H; ++y) memcpy(m + fp.Offset + (size_t)y * fp.Footprint.RowPitch, px + (size_t)y * W * 4, (size_t)W * 4);
+    s.buf->Unmap(0, nullptr);
+
+    if (FAILED(s.alloc->Reset()) || FAILED(g_cl12->Reset(s.alloc, nullptr))) return;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = tex;
+    b.Transition.Subresource = 0;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    g_cl12->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dl{};
+    dl.pResource = tex;
+    dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dl.SubresourceIndex = 0;
+    D3D12_TEXTURE_COPY_LOCATION sl{};
+    sl.pResource = s.buf;
+    sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    sl.PlacedFootprint = fp;
+    sl.PlacedFootprint.Footprint.Format = dx12TypedFormat(sl.PlacedFootprint.Footprint.Format);
+    g_cl12->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    g_cl12->ResourceBarrier(1, &b);
+    if (FAILED(g_cl12->Close())) return;
+    ID3D12CommandList* lists[] = {g_cl12};
+    g_q12->ExecuteCommandLists(1, lists);
+    if (SUCCEEDED(g_q12->Signal(g_fence12, ++g_fv12))) s.fence = g_fv12;
+}
+
+bool gfxAvailable() { return g_dev != nullptr || g_dev12 != nullptr; }
+
+// Записывает пиксели в изображение swapchain (DirectX 11: UpdateSubresource; DirectX 12: копирование на очереди игры).
+void uploadTex(void* tex, const uint8_t* px, int W, int H) {
+    if (g_dev12) dx12Upload(static_cast<ID3D12Resource*>(tex), px, (UINT)W, (UINT)H);
+    else if (g_ctx && tex) g_ctx->UpdateSubresource(static_cast<ID3D11Texture2D*>(tex), 0, nullptr, px, W * 4, 0);
+}
+
+// Список текстур изображений swapchain (по API игры).
+bool enumImages(XrSwapchain sc, std::vector<void*>& out) {
+    out.clear();
+    uint32_t cnt = 0;
+    n_xrEnumerateSwapchainImages(sc, 0, &cnt, nullptr);
+    if (cnt == 0) return false;
+    if (g_dev12) {
+        std::vector<XrSwapchainImageD3D12KHR> im(cnt);
+        for (auto& x : im) x = XrSwapchainImageD3D12KHR{XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR};
+        if (XR_FAILED(n_xrEnumerateSwapchainImages(sc, cnt, &cnt, reinterpret_cast<XrSwapchainImageBaseHeader*>(im.data())))) return false;
+        for (auto& x : im) out.push_back(x.texture);
+    } else {
+        std::vector<XrSwapchainImageD3D11KHR> im(cnt);
+        for (auto& x : im) x = XrSwapchainImageD3D11KHR{XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR};
+        if (XR_FAILED(n_xrEnumerateSwapchainImages(sc, cnt, &cnt, reinterpret_cast<XrSwapchainImageBaseHeader*>(im.data())))) return false;
+        for (auto& x : im) out.push_back(x.texture);
+    }
+    return !out.empty();
+}
+
 // --- сессия ----------------------------------------------------------------
 void teardownSession() {
     g_markerReady = false;
@@ -318,6 +502,7 @@ void teardownSession() {
     if (g_msc != XR_NULL_HANDLE && n_xrDestroySwapchain) n_xrDestroySwapchain(g_msc);
     g_msc = XR_NULL_HANDLE;
     g_mtex.clear();
+    dx12Release();
     if (g_ctx) {
         g_ctx->Release();
         g_ctx = nullptr;
@@ -354,21 +539,14 @@ void zonesInit(XrSession s) {
         g_zsc = XR_NULL_HANDLE;
         return;
     }
-    uint32_t cnt = 0;
-    n_xrEnumerateSwapchainImages(g_zsc, 0, &cnt, nullptr);
-    std::vector<XrSwapchainImageD3D11KHR> im(cnt);
-    for (auto& x : im) x = XrSwapchainImageD3D11KHR{XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR};
-    if (cnt == 0 || XR_FAILED(n_xrEnumerateSwapchainImages(
-                        g_zsc, cnt, &cnt, reinterpret_cast<XrSwapchainImageBaseHeader*>(im.data())))) {
+    if (!enumImages(g_zsc, g_ztex)) {
         logf_("зоны: не получены изображения swapchain");
         n_xrDestroySwapchain(g_zsc);
         g_zsc = XR_NULL_HANDLE;
         return;
     }
-    g_ztex.clear();
-    for (auto& x : im) g_ztex.push_back(x.texture);
     g_zReady = true;
-    logf_("зоны (отладка): готовы (изображений %u)", cnt);
+    logf_("зоны (отладка): готовы (изображений %u)", (unsigned)g_ztex.size());
 }
 
 float zoneSide(int bucket) { return (bucket + 1) * 0.005f + 0.006f; }  // диаметр зоны + поля 3 мм с каждой стороны
@@ -419,26 +597,26 @@ bool zonesDraw() {
     XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     wi.timeout = XR_INFINITE_DURATION;
     XrResult r = n_xrWaitSwapchainImage(g_zsc, &wi);
-    if (XR_SUCCEEDED(r) && idx < g_ztex.size()) g_ctx->UpdateSubresource(g_ztex[idx], 0, nullptr, px.data(), W * 4, 0);
+    if (XR_SUCCEEDED(r) && idx < g_ztex.size()) uploadTex(g_ztex[idx], px.data(), W, H);
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     n_xrReleaseSwapchainImage(g_zsc, &ri);
     return XR_SUCCEEDED(r);
 }
 
 // --- маркер: инициализация и отрисовка -------------------------------------------
-// Маркер рисуется только в процессе игры Il-2.exe (слой грузится во все OpenXR-приложения; в остальных ничего не рисуем).
+// Маркер рисуется только в процессе игры (Il-2.exe: Великие сражения; IL2Series.exe: Корея) (слой грузится во все OpenXR-приложения; в остальных ничего не рисуем).
 bool isIl2Process() {
     char exe[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
     const char* name = strrchr(exe, '\\');
     name = name ? name + 1 : exe;
-    return _stricmp(name, "Il-2.exe") == 0;
+    return _stricmp(name, "Il-2.exe") == 0 || _stricmp(name, "IL2Series.exe") == 0;
 }
 
 void markerInit(XrSession s) {
     g_markerReady = false;
     if (!isIl2Process()) {
-        logf_("маркер выключен: процесс %s не Il-2.exe", g_exe.c_str());
+        logf_("маркер выключен: процесс %s не Il-2.exe и не IL2Series.exe", g_exe.c_str());
         return;
     }
     char env[8] = {};
@@ -446,10 +624,10 @@ void markerInit(XrSession s) {
         logf_("маркер выключен переменной IL2CONTACT_MARKER=0");
         return;
     }
-    if (!g_dev || !n_xrCreateSwapchain || !n_xrEnumerateSwapchainFormats ||
+    if (!gfxAvailable() || !n_xrCreateSwapchain || !n_xrEnumerateSwapchainFormats ||
         !n_xrEnumerateSwapchainImages || !n_xrAcquireSwapchainImage || !n_xrWaitSwapchainImage ||
         !n_xrReleaseSwapchainImage) {
-        logf_("маркер недоступен: нет D3D11-устройства сессии (игра не на D3D11?) или функций swapchain");
+        logf_("маркер недоступен: нет D3D11/D3D12-устройства сессии (графический API игры не DirectX 11 и не DirectX 12?) или функций swapchain");
         return;
     }
     uint32_t n = 0;
@@ -491,22 +669,20 @@ void markerInit(XrSession s) {
         g_msc = XR_NULL_HANDLE;
         return;
     }
-    uint32_t cnt = 0;
-    n_xrEnumerateSwapchainImages(g_msc, 0, &cnt, nullptr);
-    std::vector<XrSwapchainImageD3D11KHR> im(cnt);
-    for (auto& x : im) x = XrSwapchainImageD3D11KHR{XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR};
-    if (cnt == 0 || XR_FAILED(n_xrEnumerateSwapchainImages(
-                        g_msc, cnt, &cnt, reinterpret_cast<XrSwapchainImageBaseHeader*>(im.data())))) {
+    if (!enumImages(g_msc, g_mtex)) {
         logf_("маркер: не получены изображения swapchain");
         n_xrDestroySwapchain(g_msc);
         g_msc = XR_NULL_HANDLE;
         return;
     }
-    g_mtex.clear();
-    for (auto& x : im) g_mtex.push_back(x.texture);
-    g_dev->GetImmediateContext(&g_ctx);
-    g_markerReady = (g_ctx != nullptr);
-    logf_("маркер: готов (формат DXGI %lld, изображений %u)", (long long)g_mfmt, cnt);
+    if (g_dev12) {
+        g_markerReady = dx12Init();
+    } else {
+        g_dev->GetImmediateContext(&g_ctx);
+        g_markerReady = (g_ctx != nullptr);
+    }
+    logf_("маркер: %s (графический API: DirectX %d, формат DXGI %lld, изображений %u)", g_markerReady ? "готов" : "НЕ готов", g_dev12 ? 12 : 11,
+          (long long)g_mfmt, (unsigned)g_mtex.size());
     zonesInit(s);
 }
 
@@ -613,8 +789,7 @@ bool markerDraw() {
     XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     wi.timeout = XR_INFINITE_DURATION;
     XrResult r = n_xrWaitSwapchainImage(g_msc, &wi);
-    if (XR_SUCCEEDED(r) && idx < g_mtex.size())
-        g_ctx->UpdateSubresource(g_mtex[idx], 0, nullptr, px, 2 * kMarkerPx * 4, 0);
+    if (XR_SUCCEEDED(r) && idx < g_mtex.size()) uploadTex(g_mtex[idx], px, 2 * kMarkerPx, kMarkerPx);
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     n_xrReleaseSwapchainImage(g_msc, &ri);
     return XR_SUCCEEDED(r);
@@ -902,15 +1077,28 @@ XrResult XRAPI_CALL layer_xrCreateSession(XrInstance inst, const XrSessionCreate
                                           XrSession* session) {
     // D3D11-устройство игры (нужно для маркера): берём из цепочки структур сессии.
     ID3D11Device* dev = nullptr;
-    for (auto* n = reinterpret_cast<const XrBaseInStructure*>(ci->next); n; n = n->next)
+    ID3D12Device* dev12 = nullptr;
+    ID3D12CommandQueue* q12 = nullptr;
+    for (auto* n = reinterpret_cast<const XrBaseInStructure*>(ci->next); n; n = n->next) {
         if (n->type == XR_TYPE_GRAPHICS_BINDING_D3D11_KHR)
             dev = reinterpret_cast<const XrGraphicsBindingD3D11KHR*>(n)->device;
+        else if (n->type == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR) {  // IL-2 Корея: OpenXR на DirectX 12
+            dev12 = reinterpret_cast<const XrGraphicsBindingD3D12KHR*>(n)->device;
+            q12 = reinterpret_cast<const XrGraphicsBindingD3D12KHR*>(n)->queue;
+        }
+    }
     XrResult r = n_xrCreateSession(inst, ci, session);
     if (XR_SUCCEEDED(r) && g_handExt && g_session == XR_NULL_HANDLE) {
         if (dev) {
             dev->AddRef();
             g_dev = dev;
+        } else if (dev12 && q12) {
+            dev12->AddRef();
+            q12->AddRef();
+            g_dev12 = dev12;
+            g_q12 = q12;
         }
+        logf_("графический API сессии: %s", dev ? "DirectX 11" : (dev12 ? "DirectX 12" : "не DirectX 11/12 (маркер недоступен)"));
         logf_("xrCreateSession OK, настраиваю трекинг рук");
         setupSession(*session);
     }
