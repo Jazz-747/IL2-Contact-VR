@@ -2,7 +2,7 @@ English | [Русский](README.ru.md)
 
 # IL-2 Contact VR
 
-Control the switches, buttons and levers of the **IL-2 Sturmovik: Great Battles** cockpit in VR **with your fingers, no controllers**.
+Control the switches, buttons and levers of the **IL-2 Sturmovik: Great Battles** and **Korea. IL-2 Series** cockpit in VR **with your fingers, no controllers**.
 The game is not modified: the program tracks your hands through OpenXR, and when a fingertip enters a cockpit zone, it sends the game the key that is already assigned to that action.
 
 > Status: in development. Bugs are possible. Windows 10/11.
