@@ -4,7 +4,7 @@
     "name": "XR_APILAYER_IL2CONTACT",
     "library_path": ".\\XR_APILAYER_IL2CONTACT.dll",
     "api_version": "1.0",
-    "implementation_version": "1",
+    "implementation_version": "2.7.0",
     "description": "IL-2 Contact VR: позы рук по UDP в Python-логику",
     "disable_environment": "DISABLE_XR_APILAYER_IL2CONTACT"
   }
