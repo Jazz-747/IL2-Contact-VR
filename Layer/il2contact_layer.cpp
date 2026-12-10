@@ -89,10 +89,63 @@ XrSpace g_view = XR_NULL_HANDLE;
 XrHandTrackerEXT g_ht[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
 bool g_handExt = false;
 
+// --- контроллеры (версия слоя 2.0): для шлемов без трекинга рук (PICO через Virtual Desktop и др.) ---
+// Слой добавляет в привязки игры свои действия (поза aim, курок, грип, кнопка A/X): в xrSuggestInteractionProfileBindings дописываются
+// наши привязки ТОЛЬКО к профилям, которые игра предложила сама (иначе рантайм мог бы выбрать профиль, которого у игры нет),
+// в xrAttachSessionActionSets и xrSyncActions добавляется наш набор действий. Состояние уходит в Python пакетом CTRL (отдельно от пакета рук).
+// В режиме «контроллеры» (команда Python) ведущий контроллер подставляется в пакет вместо руки: кончик = поза aim + смещение вперёд.
+#pragma pack(push, 1)
+struct CtlHand {
+    uint32_t active;    // 1 = поза контроллера валидна
+    float tip[3];       // край контроллера (STAGE, м)
+    float trigger;      // курок 0..1
+    float grip;         // грип 0..1
+    uint32_t buttons;   // бит 0 = кнопка A (правый) / X (левый)
+};
+struct CtlPkt {         // 76 байт
+    uint32_t magic;     // 0x4C525443
+    uint32_t version;   // 1
+    uint64_t frame;
+    uint32_t flags;     // бит 0 = слой сейчас подставляет контроллер вместо руки (режим «контроллеры» или авто без рук)
+    CtlHand hand[2];    // 0 = левый, 1 = правый
+};
+#pragma pack(pop)
+static_assert(sizeof(CtlPkt) == 76, "размер пакета контроллеров должен быть 76 байт");
+constexpr uint32_t kCtlMagic = 0x4C525443;
+struct CtlIn {
+    float trig = 0, grip = 0;
+    bool prim = false;
+};
+XrActionSet g_cSet = XR_NULL_HANDLE;
+XrAction g_cAim = XR_NULL_HANDLE, g_cTrig = XR_NULL_HANDLE, g_cGrip = XR_NULL_HANDLE, g_cPrim = XR_NULL_HANDLE;
+XrPath g_cHand[2] = {XR_NULL_PATH, XR_NULL_PATH};
+XrSpace g_cSpace[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+bool g_cAttached = false;
+CtlIn g_ctlIn[2];
+CtlHand g_ctlOut[2];
+bool g_ctlLastActive[2] = {false, false};
+int g_ctlAct[2][3] = {{-1, -1, -1}, {-1, -1, -1}};  // isActive действий курок/грип/A по рукам (для журнала)
+void ctlReadStates(XrSession session);
+uint64_t g_ctlGameSyncs = 0, g_ctlSyncFrame = 0, g_ctlOwnSyncs = 0;
+float g_ctlLogVal[2][3] = {{0, 0, 0}, {0, 0, 0}};
+XrVector3f g_ctlLastTip[2] = {};
+ULONGLONG g_ctlLastOk[2] = {0, 0};
+unsigned g_ctlFlags[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+std::string g_ctlBound[2];
+int g_ctlBtn[2][3] = {{0, 0, 0}, {0, 0, 0}};         // нажато ли (для журнала)
+int g_ctlLogMode = -1, g_ctlLogHand = -1, g_ctlLogSub = -1;
+std::string g_ctlLogProf[2];
+int g_ctlSyncN = 0;
+uint8_t g_ctlMode = 0;       // команда Python: 0 = руки, 1 = контроллеры, 2 = авто (контроллер, если рук нет дольше 0,7 с)
+bool g_ctlSub = false;       // сейчас контроллер подставляется вместо руки
+ULONGLONG g_realHandMs = 0;  // когда в последний раз была отслежена настоящая рука
+uint8_t g_ctlHand = 2;       // ведущий контроллер: 0 левый, 1 правый, 2 оба, 255 никакой (все лежат)
+float g_ctlTipM = 0.05f;     // смещение края контроллера вперёд от позы aim, м
+
 // --- маркер кончика пальца: маленький квад-слой с точкой, рисуется поверх кадра игры ---
 // Включён по умолчанию; отключить: переменная окружения IL2CONTACT_MARKER=0.
 // Показывается только когда рука отслеживается >30 кадров подряд и палец вытянут.
-// Текстура-атлас 2*kMarkerPx x kMarkerPx: левая половина = маркер левой руки, правая = правой (у каждой своё кольцо).
+// Текстура-атлас 3*kMarkerPx x kMarkerPx: левая ячейка = маркер левой руки, средняя = правой (у каждой своё кольцо), правая = точка взгляда (основной цвет и вид маркера, без кольца и сектора).
 // Масштаб 3200 пикс/м как раньше (64 пикс = 2 см): внутри диск маркера, снаружи кольцо заполнения при задержке.
 constexpr int kMarkerPx = 96;
 constexpr float kMarkerSize = 0.03f;  // сторона квада одной руки, м (при размере маркера 18 мм)
@@ -141,6 +194,19 @@ PFN_xrEnumerateSwapchainImages n_xrEnumerateSwapchainImages = nullptr;
 PFN_xrAcquireSwapchainImage n_xrAcquireSwapchainImage = nullptr;
 PFN_xrWaitSwapchainImage n_xrWaitSwapchainImage = nullptr;
 PFN_xrReleaseSwapchainImage n_xrReleaseSwapchainImage = nullptr;
+PFN_xrStringToPath n_xrStringToPath = nullptr;
+PFN_xrPathToString n_xrPathToString = nullptr;
+PFN_xrCreateActionSet n_xrCreateActionSet = nullptr;
+PFN_xrDestroyActionSet n_xrDestroyActionSet = nullptr;
+PFN_xrCreateAction n_xrCreateAction = nullptr;
+PFN_xrSuggestInteractionProfileBindings n_xrSuggestBindings = nullptr;
+PFN_xrAttachSessionActionSets n_xrAttachActionSets = nullptr;
+PFN_xrSyncActions n_xrSyncActions = nullptr;
+PFN_xrGetCurrentInteractionProfile n_xrGetCurProfile = nullptr;
+PFN_xrEnumerateBoundSourcesForAction n_xrEnumBound = nullptr;
+PFN_xrCreateActionSpace n_xrCreateActionSpace = nullptr;
+PFN_xrGetActionStateFloat n_xrGetActionStateFloat = nullptr;
+PFN_xrGetActionStateBoolean n_xrGetActionStateBoolean = nullptr;
 
 SOCKET g_sock = INVALID_SOCKET;
 // Команды от Python (UDP 127.0.0.1:4411, 8 байт): цвет и заполнение маркера.
@@ -156,9 +222,11 @@ constexpr uint16_t kCmdPort = 4411;
 constexpr uint32_t kCmdMagic = 0x4B4D3249;
 SOCKET g_cmd = INVALID_SOCKET;
 uint8_t g_mkBase = 0, g_mkFrac = 0;
-uint8_t g_mkRing[2] = {0, 0};
+uint8_t g_mkRing[3] = {0, 0, 0};  // кольца задержки: левая рука, правая рука, точка взгляда
 uint8_t g_mkMain[3] = {80, 255, 60};  // основной цвет маркера (команда байты 10-12)
 float g_mkScale = 1.0f;
+uint64_t g_mkCmdCount = 0;
+uint32_t g_mkLogSig = 0xFFFFFFFFu;
 uint8_t g_mkStyle = 0;  // вид маркера (команда байт 13): 0 диск, 1 кольцо с прозрачным центром (внешний:внутренний диаметр 4:3)
 
 // --- отладочный показ зон (только для отладки): по кружку на зону, квад-слой в STAGE ---
@@ -492,7 +560,18 @@ bool enumImages(XrSwapchain sc, std::vector<void*>& out) {
 }
 
 // --- сессия ----------------------------------------------------------------
+void ctlTeardown() {
+    for (int h = 0; h < 2; ++h) {
+        if (g_cSpace[h] != XR_NULL_HANDLE && n_xrDestroySpace) n_xrDestroySpace(g_cSpace[h]);
+        g_cSpace[h] = XR_NULL_HANDLE;
+        g_ctlIn[h] = CtlIn{};
+        g_ctlOut[h] = CtlHand{};
+    }
+    g_cAttached = false;
+}
+
 void teardownSession() {
+    ctlTeardown();
     g_markerReady = false;
     g_zReady = false;
     if (g_zsc != XR_NULL_HANDLE && n_xrDestroySwapchain) n_xrDestroySwapchain(g_zsc);
@@ -658,7 +737,7 @@ void markerInit(XrSession s) {
     sci.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
     sci.format = g_mfmt;
     sci.sampleCount = 1;
-    sci.width = 2 * kMarkerPx;
+    sci.width = 3 * kMarkerPx;
     sci.height = kMarkerPx;
     sci.faceCount = 1;
     sci.arraySize = 1;
@@ -719,6 +798,7 @@ void pollCmd() {
             g_mkFrac = buf[5];
             g_mkRing[0] = n >= 8 ? buf[6] : 0;
             g_mkRing[1] = n >= 8 ? buf[7] : 0;
+            g_mkRing[2] = n >= 17 ? buf[16] : 0;  // кольцо точки взгляда (слой 2.7.0)
             g_mkScale = (n >= 9 && buf[8] >= 5 && buf[8] <= 18) ? buf[8] / 18.0f : 1.0f;
             if (n >= 12 && (buf[9] | buf[10] | buf[11]) != 0) {
                 g_mkMain[0] = buf[9];
@@ -726,31 +806,46 @@ void pollCmd() {
                 g_mkMain[2] = buf[11];
             }
             g_mkStyle = (n >= 13 && buf[12] == 1) ? 1 : 0;
+            if (n >= 16) {  // ввод: режим (0 руки, 1 контроллеры), ведущий контроллер (0 левый, 1 правый, 2 оба), смещение края контроллера, мм
+                g_ctlMode = buf[13] <= 2 ? buf[13] : 0;
+                g_ctlHand = (buf[14] <= 2 || buf[14] == 255) ? buf[14] : 2;  // 255 = контроллеры лежат: маркера нет
+                g_ctlTipM = std::min<int>(buf[15], 250) / 1000.0f;
+            }
             g_mkCmdMs = GetTickCount64();
+            ++g_mkCmdCount;
+            uint32_t sig = (uint32_t)g_mkStyle | ((uint32_t)buf[8] << 8) | ((uint32_t)g_mkMain[1] << 16) | ((uint32_t)(n >= 16 ? buf[13] : 9) << 24);
+            if (sig != g_mkLogSig) {
+                g_mkLogSig = sig;
+                logf_("команда маркера: размер %u мм, вид %s, цвет %u,%u,%u, байт режима ввода %u (пакетов принято %llu, длина %d)", (unsigned)buf[8],
+                      g_mkStyle ? "кольцо" : "диск", (unsigned)g_mkMain[0], (unsigned)g_mkMain[1], (unsigned)g_mkMain[2], (unsigned)(n >= 16 ? buf[13] : 9),
+                      (unsigned long long)g_mkCmdCount, n);
+            }
         }
     }
-    if (g_mkBase != 0 || g_mkFrac != 0 || g_mkRing[0] != 0 || g_mkRing[1] != 0) {
+    if (g_mkBase != 0 || g_mkFrac != 0 || g_mkRing[0] != 0 || g_mkRing[1] != 0 || g_mkRing[2] != 0) {
         if (GetTickCount64() - g_mkCmdMs > 5000) {
             g_mkBase = 0;
             g_mkFrac = 0;
-            g_mkRing[0] = g_mkRing[1] = 0;
+            g_mkRing[0] = g_mkRing[1] = g_mkRing[2] = 0;
         }
     }
 }
 
 bool markerDraw() {
-    static uint8_t px[2 * kMarkerPx * kMarkerPx * 4];
+    static uint8_t px[3 * kMarkerPx * kMarkerPx * 4];
     static uint64_t cachedKey = ~0ull;
+    static uint8_t cachedGRing = 255;
     pollCmd();
     uint64_t key = ((uint64_t)g_mkStyle << 56) | ((uint64_t)g_mkMain[0] << 48) | ((uint64_t)g_mkMain[1] << 40) | ((uint64_t)g_mkMain[2] << 32) | ((uint64_t)g_mkBase << 24) | ((uint64_t)g_mkFrac << 16) | ((uint64_t)g_mkRing[0] << 8) | g_mkRing[1];
-    if (key != cachedKey) {
+    if (key != cachedKey || g_mkRing[2] != cachedGRing) {
         // основной цвет по состоянию; доля круга по часовой от верха закрашена зелёным (всегда стандартным, не MARKER_COLOR);
         // снаружи диска кольцо задержки: тусклая дорожка и яркая заполненная часть по часовой от верха
         static const uint8_t kCol[4][3] = {{80, 255, 60}, {255, 220, 0}, {255, 40, 30}, {204, 204, 204}};  // зелёный, жёлтый, красный, серый (коррекция)
         uint8_t kMain[3] = {g_mkMain[0], g_mkMain[1], g_mkMain[2]};
         const uint8_t* base = g_mkBase == 0 ? kMain : kCol[g_mkBase];
         const float c0 = (kMarkerPx - 1) * 0.5f;
-        for (int hand = 0; hand < 2; ++hand) {
+        for (int hand = 0; hand < 3; ++hand) {  // 2 = точка взгляда: основной цвет, без кольца и сектора
+            const bool gz = hand == 2;
             float ring = g_mkRing[hand] / 255.0f;
             for (int y = 0; y < kMarkerPx; ++y)
                 for (int x = 0; x < kMarkerPx; ++x) {
@@ -762,8 +857,8 @@ bool markerDraw() {
                     float ang = std::atan2(dx, -dy);  // 0 = верх, по часовой
                     if (ang < 0) ang += 6.2831853f;
                     float turn = ang / 6.2831853f;
-                    bool sector = g_mkBase != 0 && turn < g_mkFrac / 255.0f;
-                    const uint8_t* c = sector ? kCol[0] : base;  // сектор прогресса всегда зелёный
+                    bool sector = !gz && g_mkBase != 0 && turn < g_mkFrac / 255.0f;
+                    const uint8_t* c = sector ? kCol[0] : (gz ? kMain : base);  // сектор прогресса всегда зелёный
                     bool whiteDot = d < 7.f && g_mkStyle == 0;  // у кольца центр прозрачный, белой точки нет
                     uint8_t r = whiteDot ? 255 : c[0], g = whiteDot ? 255 : c[1], b = whiteDot ? 255 : c[2];
                     if (ring > 0.f && d >= 34.f && d <= 42.f) {
@@ -773,7 +868,7 @@ bool markerDraw() {
                         r = 255; g = on ? 255 : 200; b = on ? 255 : 200;
                         a = k * (on ? 1.f : 0.35f);
                     }
-                    uint8_t* o = &px[(y * 2 * kMarkerPx + hand * kMarkerPx + x) * 4];
+                    uint8_t* o = &px[(y * 3 * kMarkerPx + hand * kMarkerPx + x) * 4];
                     if ((uint8_t)(a * 255.f) == 0) r = g = b = 0;  // у полностью прозрачных пикселей цвет 0: иначе на краю квада при фильтрации проступает тонкая цветная полоска
                     o[0] = g_mbgra ? b : r;
                     o[1] = g;
@@ -782,6 +877,7 @@ bool markerDraw() {
                 }
         }
         cachedKey = key;
+        cachedGRing = g_mkRing[2];
     }
     uint32_t idx = 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -789,7 +885,7 @@ bool markerDraw() {
     XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     wi.timeout = XR_INFINITE_DURATION;
     XrResult r = n_xrWaitSwapchainImage(g_msc, &wi);
-    if (XR_SUCCEEDED(r) && idx < g_mtex.size()) uploadTex(g_mtex[idx], px, 2 * kMarkerPx, kMarkerPx);
+    if (XR_SUCCEEDED(r) && idx < g_mtex.size()) uploadTex(g_mtex[idx], px, 3 * kMarkerPx, kMarkerPx);
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     n_xrReleaseSwapchainImage(g_msc, &ri);
     return XR_SUCCEEDED(r);
@@ -865,7 +961,7 @@ void setupSession(XrSession s) {
     r = n_xrCreateReferenceSpace(s, &rs, &g_view);
     if (XR_FAILED(r)) logf_("VIEW-пространство не создано: %d (голова не пишется)", (int)r);
 
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 2 && g_handExt; ++i) {
         XrHandTrackerCreateInfoEXT ci{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
         ci.hand = i == 0 ? XR_HAND_LEFT_EXT : XR_HAND_RIGHT_EXT;
         ci.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
@@ -980,8 +1076,99 @@ void capture(XrTime t) {
         }
     }
 
+    // контроллеры: поза aim + состояние кнопок (после xrSyncActions игры), край = смещение вперёд по оси -Z
+    // игра может не вызывать xrSyncActions каждый кадр: тогда синхронизируем свой набор действий сами
+    if (g_cAttached && g_cSet != XR_NULL_HANDLE && g_session != XR_NULL_HANDLE && n_xrSyncActions && g_ctlSyncFrame + 1 < g_frame) {
+        XrActiveActionSet one{g_cSet, XR_NULL_PATH};
+        XrActionsSyncInfo si2{XR_TYPE_ACTIONS_SYNC_INFO};
+        si2.countActiveActionSets = 1;
+        si2.activeActionSets = &one;
+        XrResult rs = n_xrSyncActions(g_session, &si2);
+        if (g_ctlOwnSyncs++ == 0) logf_("контроллеры: игра не вызывает xrSyncActions каждый кадр (вызовов игры: %llu), слой синхронизирует сам (результат %d)", (unsigned long long)g_ctlGameSyncs, (int)rs);
+        if (XR_SUCCEEDED(rs)) ctlReadStates(g_session);
+    }
+    CtlPkt cp{};
+    cp.magic = kCtlMagic;
+    cp.version = 1;
+    cp.frame = g_frame;
+    if (g_cAttached) {
+        for (int h = 0; h < 2; ++h) {
+            g_ctlOut[h] = CtlHand{};
+            if (g_cSpace[h] == XR_NULL_HANDLE) continue;
+            XrSpaceLocation cl{XR_TYPE_SPACE_LOCATION};
+            const XrSpaceLocationFlags need2 = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            const XrSpaceLocationFlags needT = XR_SPACE_LOCATION_POSITION_TRACKED_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+            if (XR_FAILED(n_xrLocateSpace(g_cSpace[h], g_stage, t, &cl))) continue;
+            if ((unsigned)cl.locationFlags != g_ctlFlags[h]) {
+                g_ctlFlags[h] = (unsigned)cl.locationFlags;
+                static int s_flagLogs = 0;
+                if (s_flagLogs++ < 20)
+                    logf_("контроллер %s: флаги позы 0x%X (valid %s, tracked %s)", h ? "правый" : "левый", (unsigned)cl.locationFlags,
+                      (cl.locationFlags & need2) == need2 ? "да" : "нет", (cl.locationFlags & needT) == needT ? "да" : "нет");
+            }
+            if ((cl.locationFlags & need2) != need2) {  // tracked не требуем: у Virtual Desktop он мигает у контроллера в руке, маркер от этого пропадал
+                // кратковременный срыв отслеживания (до 250 мс): держим последнюю точку, чтобы маркер не мигал
+                if (g_ctlLastOk[h] && GetTickCount64() - g_ctlLastOk[h] < 250) {
+                    g_ctlOut[h].active = 1;
+                    g_ctlOut[h].tip[0] = g_ctlLastTip[h].x;
+                    g_ctlOut[h].tip[1] = g_ctlLastTip[h].y;
+                    g_ctlOut[h].tip[2] = g_ctlLastTip[h].z;
+                    g_ctlOut[h].trigger = g_ctlIn[h].trig;
+                    g_ctlOut[h].grip = g_ctlIn[h].grip;
+                    g_ctlOut[h].buttons = g_ctlIn[h].prim ? 1u : 0u;
+                }
+                continue;
+            }
+            const XrQuaternionf& q = cl.pose.orientation;
+            float L = g_ctlTipM;
+            g_ctlOut[h].active = 1;
+            g_ctlOut[h].tip[0] = cl.pose.position.x - L * 2.f * (q.x * q.z + q.w * q.y);
+            g_ctlOut[h].tip[1] = cl.pose.position.y - L * 2.f * (q.y * q.z - q.w * q.x);
+            g_ctlOut[h].tip[2] = cl.pose.position.z - L * (1.f - 2.f * (q.x * q.x + q.y * q.y));
+            g_ctlLastTip[h] = {g_ctlOut[h].tip[0], g_ctlOut[h].tip[1], g_ctlOut[h].tip[2]};
+            g_ctlLastOk[h] = GetTickCount64();
+            g_ctlOut[h].trigger = g_ctlIn[h].trig;
+            g_ctlOut[h].grip = g_ctlIn[h].grip;
+            g_ctlOut[h].buttons = g_ctlIn[h].prim ? 1u : 0u;
+        }
+        cp.hand[0] = g_ctlOut[0];
+        cp.hand[1] = g_ctlOut[1];
+        for (int h = 0; h < 2; ++h) {
+            bool a = g_ctlOut[h].active != 0;
+            if (a != g_ctlLastActive[h]) {
+                g_ctlLastActive[h] = a;
+                logf_("контроллер %s: %s", h ? "правый" : "левый", a ? "отслеживается" : "нет позы");
+            }
+        }
+    }
+
+    // ведущий контроллер подставляется вместо руки h: кончик = край контроллера, жест «указывает» всегда
+    auto ctlSlot = [&](int h) {
+        bool ok = g_cAttached && g_ctlOut[h].active && (g_ctlHand == 2 || g_ctlHand == h);
+        if (ok) {
+            for (int k = 0; k < 8; ++k) memcpy(p.hand[h].j[k], g_ctlOut[h].tip, sizeof g_ctlOut[h].tip);
+            p.hand[h].active = 1;
+            g_mk[h].miss = 0;
+            ++g_mk[h].activeFrames;
+            if (g_mk[h].activeFrames > kWarmFrames) {
+                g_mk[h].pointing = true;
+                g_mk[h].pointMs = GetTickCount64();
+                g_mk[h].show = true;
+                g_mk[h].pos = {g_ctlOut[h].tip[0], g_ctlOut[h].tip[1], g_ctlOut[h].tip[2]};
+            }
+        } else if (++g_mk[h].miss > kMaxMiss) {
+            g_mk[h].activeFrames = 0;
+            g_mk[h].pointing = false;
+        } else if (g_mk[h].activeFrames > kWarmFrames && GetTickCount64() - g_mk[h].pointMs < 120) {
+            g_mk[h].show = true;
+        }
+    };
     for (int h = 0; h < 2; ++h) {
         g_mk[h].show = false;
+        if (g_ctlMode == 1) {  // режим контроллеров: руки не читаем
+            ctlSlot(h);
+            continue;
+        }
         if (g_ht[h] == XR_NULL_HANDLE) continue;
         XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
         li.baseSpace = g_stage;
@@ -1047,11 +1234,34 @@ void capture(XrTime t) {
         }
     }
 
+    if (g_ctlMode == 2) {  // авто: контроллер, пока настоящих рук нет дольше 0,7 с; руки вернулись = снова руки
+        ULONGLONG nowC = GetTickCount64();
+        if (p.hand[0].active || p.hand[1].active) g_realHandMs = nowC;
+        g_ctlSub = g_cAttached && nowC - g_realHandMs > 700 && (g_ctlOut[0].active || g_ctlOut[1].active);
+        if (g_ctlSub)
+            for (int h = 0; h < 2; ++h) ctlSlot(h);
+    } else {
+        g_ctlSub = g_ctlMode == 1;
+    }
+    cp.flags = g_ctlSub ? 1u : 0u;
+    if ((int)g_ctlMode != g_ctlLogMode || (int)g_ctlHand != g_ctlLogHand || (int)g_ctlSub != g_ctlLogSub) {
+        g_ctlLogMode = g_ctlMode;
+        g_ctlLogHand = g_ctlHand;
+        g_ctlLogSub = g_ctlSub;
+        logf_("ввод слоя: режим %s, ведущий контроллер %s, смещение края %.0f мм, контроллер вместо руки: %s",
+              g_ctlMode == 1 ? "контроллеры" : (g_ctlMode == 2 ? "авто" : "руки"),
+              g_ctlHand == 0 ? "левый" : (g_ctlHand == 1 ? "правый" : (g_ctlHand == 2 ? "оба" : "нет (лежат)")), g_ctlTipM * 1000.0f, g_ctlSub ? "да" : "нет");
+    }
+
     diagWrite(p);
 
-    if (g_sock != INVALID_SOCKET)
+    if (g_sock != INVALID_SOCKET) {
         sendto(g_sock, reinterpret_cast<const char*>(&p), sizeof p, 0,
                reinterpret_cast<const sockaddr*>(&g_dst), sizeof g_dst);
+        if (g_cAttached)
+            sendto(g_sock, reinterpret_cast<const char*>(&cp), sizeof cp, 0,
+                   reinterpret_cast<const sockaddr*>(&g_dst), sizeof g_dst);
+    }
 
     // лог: смена состояния рук + статус примерно раз в 2-3 секунды
     bool changed = false;
@@ -1088,7 +1298,7 @@ XrResult XRAPI_CALL layer_xrCreateSession(XrInstance inst, const XrSessionCreate
         }
     }
     XrResult r = n_xrCreateSession(inst, ci, session);
-    if (XR_SUCCEEDED(r) && g_handExt && g_session == XR_NULL_HANDLE) {
+    if (XR_SUCCEEDED(r) && (g_handExt || g_cSet != XR_NULL_HANDLE) && g_session == XR_NULL_HANDLE) {  // без трекинга рук слой всё равно нужен: контроллеры
         if (dev) {
             dev->AddRef();
             g_dev = dev;
@@ -1142,8 +1352,12 @@ XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndInfo* in
 
     capture(info->displayTime);
     if (g_cmd != INVALID_SOCKET) pollCmd();
-    bool wantMk = g_markerReady && g_markerEnabled && g_headOk && (g_mk[0].show || g_mk[1].show);
     bool wantZ = g_zReady && g_headOk && g_cmd != INVALID_SOCKET && !g_zones.empty() && GetTickCount64() - g_zonesMs < 1000;
+    const ZoneItem* gazeDot = nullptr;  // зона с флагом 4 = точка взгляда: рисуется маркером (вид, цвет и размер из настроек слоя), а не кружком зоны
+    if (wantZ)
+        for (const ZoneItem& z : g_zones)
+            if (z.flags & 4) { gazeDot = &z; break; }
+    bool wantMk = g_markerReady && g_markerEnabled && g_headOk && (g_mk[0].show || g_mk[1].show || gazeDot);
     if (!wantMk && !wantZ) return n_xrEndFrame(session, info);
     bool mkOk = wantMk && markerDraw();
     bool zOk = wantZ && zonesDraw();
@@ -1154,6 +1368,7 @@ XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndInfo* in
         size_t n = std::min(g_zones.size(), g_zCap);  // Python шлёт самые важные первыми: впереди взгляда и ближе к голове
         for (size_t k = 0; k < n; ++k) {
             const ZoneItem& z = g_zones[k];
+            if (z.flags & 4) continue;
             int b = std::min(kZBuckets - 1, std::max(0, (int)std::lround(z.dmm / 5.0) - 1));
             XrCompositionLayerQuad q{XR_TYPE_COMPOSITION_LAYER_QUAD};
             q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
@@ -1169,7 +1384,7 @@ XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndInfo* in
             zq.push_back(q);
         }
     }
-    XrCompositionLayerQuad mq[2];
+    XrCompositionLayerQuad mq[3];
     int nq = 0;
     if (mkOk)
         for (int h = 0; h < 2; ++h) {
@@ -1188,6 +1403,20 @@ XrResult XRAPI_CALL layer_xrEndFrame(XrSession session, const XrFrameEndInfo* in
             q.size = {kMarkerSize * g_mkScale, kMarkerSize * g_mkScale};
             mq[nq++] = q;
         }
+    XrCompositionLayerQuad gq{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    if (mkOk && gazeDot) {
+        gq.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+        gq.space = g_stage;
+        gq.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        gq.subImage.swapchain = g_msc;
+        gq.subImage.imageRect.offset = {2 * kMarkerPx, 0};
+        gq.subImage.imageRect.extent = {kMarkerPx, kMarkerPx};
+        gq.subImage.imageArrayIndex = 0;
+        gq.pose.orientation = g_headQ;
+        gq.pose.position = {gazeDot->x, gazeDot->y, gazeDot->z};
+        gq.size = {kMarkerSize * g_mkScale, kMarkerSize * g_mkScale};
+        mq[nq++] = gq;
+    }
     static bool first = true;
     if (first) {
         logf_("маркер/зоны: первый кадр с квад-слоем (слоёв игры %u, зон %u)", info->layerCount, (unsigned)zq.size());
@@ -1255,6 +1484,253 @@ XrResult XRAPI_CALL layer_xrLocateViews(XrSession session, const XrViewLocateInf
     return r;
 }
 
+// --- контроллеры: перехват привязок/attach/sync -------------------------------------------------
+// Профили, к которым дописываем свои привязки: {профиль, путь курка, путь грипа (nullptr = нет), кнопка A/X левого, правого}.
+struct CtlProfile {
+    const char* name;
+    const char* trig;
+    const char* grip;
+    const char* primL;
+    const char* primR;
+};
+constexpr CtlProfile kCtlProfiles[] = {
+    {"/interaction_profiles/oculus/touch_controller", "trigger/value", "squeeze/value", "x/click", "a/click"},
+    {"/interaction_profiles/meta/touch_controller_plus", "trigger/value", "squeeze/value", "x/click", "a/click"},
+    {"/interaction_profiles/meta/touch_pro_controller", "trigger/value", "squeeze/value", "x/click", "a/click"},
+    {"/interaction_profiles/bytedance/pico4_controller", "trigger/value", "squeeze/value", "x/click", "a/click"},
+    {"/interaction_profiles/bytedance/pico_neo3_controller", "trigger/value", "squeeze/value", "x/click", "a/click"},
+    {"/interaction_profiles/valve/index_controller", "trigger/value", "squeeze/value", "a/click", "a/click"},
+    {"/interaction_profiles/htc/vive_controller", "trigger/value", "squeeze/click", "menu/click", "menu/click"},
+    {"/interaction_profiles/microsoft/motion_controller", "trigger/value", "squeeze/click", "menu/click", "menu/click"},
+    {"/interaction_profiles/khr/simple_controller", "select/click", nullptr, "menu/click", "menu/click"},
+};
+
+std::string pathStr(XrPath p) {
+    char b[256];
+    uint32_t n = 0;
+    if (n_xrPathToString && XR_SUCCEEDED(n_xrPathToString(g_inst, p, sizeof b, &n, b))) return b;
+    return "";
+}
+
+// Наши действия создаются один раз вместе с инстансом (наборы действий не привязаны к сессии).
+void ctlCreateActions() {
+    if (!n_xrStringToPath || !n_xrCreateActionSet || !n_xrCreateAction || !n_xrSuggestBindings || !n_xrAttachActionSets ||
+        !n_xrSyncActions || !n_xrCreateActionSpace || !n_xrGetActionStateFloat || !n_xrGetActionStateBoolean || !n_xrPathToString) {
+        logf_("контроллеры: нужные функции OpenXR недоступны, режим контроллеров выключен");
+        return;
+    }
+    if (XR_FAILED(n_xrStringToPath(g_inst, "/user/hand/left", &g_cHand[0])) || XR_FAILED(n_xrStringToPath(g_inst, "/user/hand/right", &g_cHand[1]))) return;
+    XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
+    strcpy_s(si.actionSetName, "il2contact_ctl");
+    strcpy_s(si.localizedActionSetName, "IL-2 Contact");
+    si.priority = 0;
+    XrResult r = n_xrCreateActionSet(g_inst, &si, &g_cSet);
+    if (XR_FAILED(r)) {
+        logf_("контроллеры: xrCreateActionSet не удался (%d)", (int)r);
+        g_cSet = XR_NULL_HANDLE;
+        return;
+    }
+    auto mk = [&](XrAction& out, const char* name, const char* loc, XrActionType type) {
+        XrActionCreateInfo ai{XR_TYPE_ACTION_CREATE_INFO};
+        ai.actionType = type;
+        strcpy_s(ai.actionName, name);
+        strcpy_s(ai.localizedActionName, loc);
+        ai.countSubactionPaths = 2;
+        ai.subactionPaths = g_cHand;
+        XrResult rr = n_xrCreateAction(g_cSet, &ai, &out);
+        if (XR_FAILED(rr)) {
+            logf_("контроллеры: xrCreateAction %s не удался (%d)", name, (int)rr);
+            out = XR_NULL_HANDLE;
+        }
+    };
+    mk(g_cAim, "ctl_aim", "Aim", XR_ACTION_TYPE_POSE_INPUT);
+    mk(g_cTrig, "ctl_trigger", "Trigger", XR_ACTION_TYPE_FLOAT_INPUT);
+    mk(g_cGrip, "ctl_grip", "Grip", XR_ACTION_TYPE_FLOAT_INPUT);
+    mk(g_cPrim, "ctl_primary", "Primary", XR_ACTION_TYPE_BOOLEAN_INPUT);
+    if (!g_cAim || !g_cTrig || !g_cGrip || !g_cPrim) g_cSet = XR_NULL_HANDLE;
+}
+
+XrResult XRAPI_CALL layer_xrSuggestInteractionProfileBindings(XrInstance inst, const XrInteractionProfileSuggestedBinding* sb) {
+    if (!sb || g_cSet == XR_NULL_HANDLE || !n_xrStringToPath) return n_xrSuggestBindings(inst, sb);
+    std::string prof = pathStr(sb->interactionProfile);
+    const CtlProfile* cp = nullptr;
+    for (const auto& c : kCtlProfiles)
+        if (prof == c.name) cp = &c;
+    if (!cp) {
+        logf_("привязки игры: профиль %s (свои привязки слоя не добавляются)", prof.c_str());
+        return n_xrSuggestBindings(inst, sb);
+    }
+    std::vector<XrActionSuggestedBinding> b(sb->suggestedBindings, sb->suggestedBindings + sb->countSuggestedBindings);
+    int added = 0;
+    auto add = [&](XrAction a, const std::string& path) {
+        XrPath xp = XR_NULL_PATH;
+        if (a != XR_NULL_HANDLE && XR_SUCCEEDED(n_xrStringToPath(g_inst, path.c_str(), &xp))) {
+            b.push_back({a, xp});
+            ++added;
+        }
+    };
+    for (int h = 0; h < 2; ++h) {
+        std::string hp = h ? "/user/hand/right/input/" : "/user/hand/left/input/";
+        add(g_cAim, hp + "aim/pose");
+        add(g_cTrig, hp + cp->trig);
+        if (cp->grip) add(g_cGrip, hp + cp->grip);
+        add(g_cPrim, hp + (h ? cp->primR : cp->primL));
+    }
+    XrInteractionProfileSuggestedBinding m = *sb;
+    m.countSuggestedBindings = (uint32_t)b.size();
+    m.suggestedBindings = b.data();
+    XrResult r = n_xrSuggestBindings(inst, &m);
+    if (XR_SUCCEEDED(r)) {
+        logf_("привязки игры: профиль %s, добавлено привязок слоя: %d", prof.c_str(), added);
+        return r;
+    }
+    logf_("привязки игры: профиль %s, с привязками слоя отказ (%d), передаю как есть", prof.c_str(), (int)r);
+    return n_xrSuggestBindings(inst, sb);
+}
+
+XrResult XRAPI_CALL layer_xrAttachSessionActionSets(XrSession session, const XrSessionActionSetsAttachInfo* ai) {
+    if (!ai || g_cSet == XR_NULL_HANDLE) return n_xrAttachActionSets(session, ai);
+    std::vector<XrActionSet> sets(ai->actionSets, ai->actionSets + ai->countActionSets);
+    sets.push_back(g_cSet);
+    XrSessionActionSetsAttachInfo m = *ai;
+    m.countActionSets = (uint32_t)sets.size();
+    m.actionSets = sets.data();
+    XrResult r = n_xrAttachActionSets(session, &m);
+    if (XR_FAILED(r)) {
+        logf_("контроллеры: attach с набором слоя не удался (%d), передаю как есть", (int)r);
+        return n_xrAttachActionSets(session, ai);
+    }
+    ctlTeardown();
+    bool ok = true;
+    for (int h = 0; h < 2; ++h) {
+        XrActionSpaceCreateInfo sp{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        sp.action = g_cAim;
+        sp.subactionPath = g_cHand[h];
+        sp.poseInActionSpace.orientation.w = 1.0f;
+        if (XR_FAILED(n_xrCreateActionSpace(session, &sp, &g_cSpace[h]))) {
+            g_cSpace[h] = XR_NULL_HANDLE;
+            ok = false;
+        }
+    }
+    g_cAttached = ok;
+    logf_("контроллеры: набор действий слоя подключён (%s)", ok ? "OK" : "пространства не созданы");
+    return r;
+}
+
+void ctlReadStates(XrSession session) {
+        for (int h = 0; h < 2; ++h) {
+            XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+            gi.subactionPath = g_cHand[h];
+            XrActionStateFloat sf{XR_TYPE_ACTION_STATE_FLOAT};
+            gi.action = g_cTrig;
+            g_ctlIn[h].trig = (XR_SUCCEEDED(n_xrGetActionStateFloat(session, &gi, &sf)) && sf.isActive) ? sf.currentState : 0.f;
+            sf = XrActionStateFloat{XR_TYPE_ACTION_STATE_FLOAT};
+            gi.action = g_cGrip;
+            g_ctlIn[h].grip = (XR_SUCCEEDED(n_xrGetActionStateFloat(session, &gi, &sf)) && sf.isActive) ? sf.currentState : 0.f;
+            XrActionStateBoolean sbn{XR_TYPE_ACTION_STATE_BOOLEAN};
+            gi.action = g_cPrim;
+            XrResult rb = n_xrGetActionStateBoolean(session, &gi, &sbn);
+            g_ctlIn[h].prim = XR_SUCCEEDED(rb) && sbn.isActive && sbn.currentState;
+        }
+        // диагностика ввода: какие действия активны у рантайма и когда нажимаются (в журнал только изменения)
+        for (int h = 0; h < 2; ++h) {
+            XrActionStateGetInfo di{XR_TYPE_ACTION_STATE_GET_INFO};
+            di.subactionPath = g_cHand[h];
+            XrActionStateFloat f1{XR_TYPE_ACTION_STATE_FLOAT};
+            XrActionStateFloat f2{XR_TYPE_ACTION_STATE_FLOAT};
+            XrActionStateBoolean b1{XR_TYPE_ACTION_STATE_BOOLEAN};
+            di.action = g_cTrig;
+            XrResult r1 = n_xrGetActionStateFloat(session, &di, &f1);
+            di.action = g_cGrip;
+            XrResult r2 = n_xrGetActionStateFloat(session, &di, &f2);
+            di.action = g_cPrim;
+            XrResult r3 = n_xrGetActionStateBoolean(session, &di, &b1);
+            int act[3] = {XR_SUCCEEDED(r1) ? (int)f1.isActive : -(int)r1, XR_SUCCEEDED(r2) ? (int)f2.isActive : -(int)r2,
+                          XR_SUCCEEDED(r3) ? (int)b1.isActive : -(int)r3};
+            for (int k = 0; k < 3; ++k)
+                if (act[k] != g_ctlAct[h][k]) {
+                    g_ctlAct[h][k] = act[k];
+                    logf_("контроллер %s: действие «%s» %s (код %d)", h ? "правый" : "левый", k == 0 ? "курок" : (k == 1 ? "грип" : "A/X"),
+                          act[k] == 1 ? "активно" : "НЕ активно (нет привязки у рантайма?)", act[k]);
+                }
+            {
+                float vals[3] = {f1.currentState, f2.currentState, b1.currentState ? 1.f : 0.f};
+                for (int k = 0; k < 3; ++k)
+                    if (std::fabs(vals[k] - g_ctlLogVal[h][k]) >= 0.15f) {
+                        g_ctlLogVal[h][k] = vals[k];
+                        logf_("контроллер %s: значение «%s» = %.2f (активно %d)", h ? "правый" : "левый",
+                              k == 0 ? "курок" : (k == 1 ? "грип" : "A/X"), vals[k], act[k]);
+                    }
+            }
+            int dn[3] = {f1.currentState > 0.1f, f2.currentState > 0.1f, (int)b1.currentState};
+            for (int k = 0; k < 3; ++k)
+                if (dn[k] != g_ctlBtn[h][k]) {
+                    g_ctlBtn[h][k] = dn[k];
+                    logf_("контроллер %s: %s %s", h ? "правый" : "левый", k == 0 ? "курок" : (k == 1 ? "грип" : "A/X"), dn[k] ? "нажат" : "отпущен");
+                }
+        }
+        if (n_xrEnumBound && (g_ctlSyncN % 300) == 0)
+            for (int h = 0; h < 2; ++h) {
+                std::string sig;
+                XrAction acts[3] = {g_cTrig, g_cGrip, g_cPrim};
+                const char* an[3] = {"курок", "грип", "A/X"};
+                for (int k = 0; k < 3; ++k) {
+                    XrBoundSourcesForActionEnumerateInfo bi{XR_TYPE_BOUND_SOURCES_FOR_ACTION_ENUMERATE_INFO};
+                    bi.action = acts[k];
+                    uint32_t cnt = 0;
+                    XrPath src[16];
+                    XrResult rr = n_xrEnumBound(session, &bi, 16, &cnt, src);
+                    sig += std::string(an[k]) + ": ";
+                    if (XR_FAILED(rr)) sig += "ошибка " + std::to_string((int)rr);
+                    else {
+                        sig += std::to_string(cnt) + " ист.";
+                        for (uint32_t i = 0; i < cnt && i < 16; ++i) sig += " " + pathStr(src[i]);
+                    }
+                    sig += "; ";
+                }
+                if (sig != g_ctlBound[h]) {
+                    g_ctlBound[h] = sig;
+                    logf_("контроллер %s: источники привязок: %s", h ? "правый" : "левый", sig.c_str());
+                }
+            }
+        if (n_xrGetCurProfile && (g_ctlSyncN++ % 300) == 0)
+            for (int h = 0; h < 2; ++h) {
+                XrInteractionProfileState ps{XR_TYPE_INTERACTION_PROFILE_STATE};
+                if (XR_SUCCEEDED(n_xrGetCurProfile(session, g_cHand[h], &ps))) {
+                    std::string nm = ps.interactionProfile ? pathStr(ps.interactionProfile) : "(нет)";
+                    if (nm != g_ctlLogProf[h]) {
+                        g_ctlLogProf[h] = nm;
+                        logf_("контроллер %s: профиль рантайма %s", h ? "правый" : "левый", nm.c_str());
+                    }
+                }
+            }
+}
+
+XrResult XRAPI_CALL layer_xrSyncActions(XrSession session, const XrActionsSyncInfo* si) {
+    if (!g_cAttached || !si) return n_xrSyncActions(session, si);
+    std::vector<XrActiveActionSet> as(si->activeActionSets, si->activeActionSets + si->countActiveActionSets);
+    bool has = false;
+    for (const auto& a : as)
+        if (a.actionSet == g_cSet) has = true;
+    XrResult r;
+    if (has) {
+        r = n_xrSyncActions(session, si);
+    } else {
+        as.push_back({g_cSet, XR_NULL_PATH});
+        XrActionsSyncInfo m = *si;
+        m.countActiveActionSets = (uint32_t)as.size();
+        m.activeActionSets = as.data();
+        r = n_xrSyncActions(session, &m);
+        if (XR_FAILED(r)) return n_xrSyncActions(session, si);  // набор слоя мешает: игра важнее
+    }
+    if (XR_SUCCEEDED(r)) {
+        g_ctlGameSyncs++;
+        g_ctlSyncFrame = g_frame;
+        ctlReadStates(session);
+    }
+    return r;
+}
+
 XrResult XRAPI_CALL layer_xrDestroyInstance(XrInstance inst) {
     logf_("xrDestroyInstance");
     teardownSession();
@@ -1280,6 +1756,12 @@ XrResult XRAPI_CALL layer_xrGetInstanceProcAddr(XrInstance inst, const char* nam
         *fn = reinterpret_cast<PFN_xrVoidFunction>(layer_xrLocateViews);
     else if (!strcmp(name, "xrDestroyInstance"))
         *fn = reinterpret_cast<PFN_xrVoidFunction>(layer_xrDestroyInstance);
+    else if (!strcmp(name, "xrSuggestInteractionProfileBindings") && g_cSet != XR_NULL_HANDLE && n_xrSuggestBindings)
+        *fn = reinterpret_cast<PFN_xrVoidFunction>(layer_xrSuggestInteractionProfileBindings);
+    else if (!strcmp(name, "xrAttachSessionActionSets") && g_cSet != XR_NULL_HANDLE && n_xrAttachActionSets)
+        *fn = reinterpret_cast<PFN_xrVoidFunction>(layer_xrAttachSessionActionSets);
+    else if (!strcmp(name, "xrSyncActions") && g_cSet != XR_NULL_HANDLE && n_xrSyncActions)
+        *fn = reinterpret_cast<PFN_xrVoidFunction>(layer_xrSyncActions);
     return r;
 }
 
@@ -1327,6 +1809,20 @@ XrResult XRAPI_CALL layer_xrCreateApiLayerInstance(const XrInstanceCreateInfo* c
 
     g_next = gipa;
     g_inst = *inst;
+    LOAD(xrStringToPath);
+    LOAD(xrPathToString);
+    LOAD(xrCreateActionSet);
+    LOAD(xrDestroyActionSet);
+    LOAD(xrCreateAction);
+    g_next(*inst, "xrSuggestInteractionProfileBindings", reinterpret_cast<PFN_xrVoidFunction*>(&n_xrSuggestBindings));
+    g_next(*inst, "xrAttachSessionActionSets", reinterpret_cast<PFN_xrVoidFunction*>(&n_xrAttachActionSets));
+    LOAD(xrSyncActions);
+    g_next(*inst, "xrGetCurrentInteractionProfile", reinterpret_cast<PFN_xrVoidFunction*>(&n_xrGetCurProfile));
+    LOAD(xrCreateActionSpace);
+    LOAD(xrGetActionStateFloat);
+    LOAD(xrGetActionStateBoolean);
+    g_next(*inst, "xrEnumerateBoundSourcesForAction", reinterpret_cast<PFN_xrVoidFunction*>(&n_xrEnumBound));
+    ctlCreateActions();
     LOAD(xrCreateSession);
     LOAD(xrDestroySession);
     LOAD(xrDestroyInstance);
